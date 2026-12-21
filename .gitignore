@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.zip
+.venv/
+.pytest_cache/
+.storage/
+*.log
+history.json
+owned.json
+pending.json
+before-*.json

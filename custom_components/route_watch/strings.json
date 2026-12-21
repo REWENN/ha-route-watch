@@ -1,0 +1,35 @@
+{
+  "title": "Route Watch",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Router",
+        "description": "Uses an existing Keenetic Router Pro connection. Starts in observation mode.",
+        "data": {
+          "router": "Router"
+        }
+      },
+      "lists": {
+        "title": "Lists and tunnels",
+        "data": {
+          "ai": "AI services",
+          "discord": "Discord",
+          "vpn": "VPN",
+          "sg": "Singapore",
+          "lv": "Latvia",
+          "pc": "Optional computer IPv4 for Discord voice"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Check local HTTP port 80 and NDW4.",
+      "bad_mapping": "Check list assignments, computer address and active routes."
+    },
+    "abort": {
+      "single_instance_allowed": "Only one router is supported.",
+      "already_configured": "Already configured.",
+      "missing_router": "Set up Keenetic Router Pro first.",
+      "missing_lists": "Three named lists and two active WireGuard tunnels required."
+    }
+  }
+}

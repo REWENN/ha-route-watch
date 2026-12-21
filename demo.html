@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru"><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Route Watch · Демонстрация</title>
+<style>body{margin:0;background:#f4f7fa}aside{font:13px system-ui;text-align:center;padding:8px;color:white;background:#1b3743}ha-route-watch{height:auto}</style>
+<aside>Демонстрация · Тестовые данные · Изменения остаются в этой вкладке</aside>
+<ha-route-watch></ha-route-watch>
+<script src="./custom_components/route_watch/panel.js"></script>
+<script>
+const report={at:new Date().toISOString(),enabled:['ai'],groups:{ai:'Нейросети',vpn:'VPN',chat:'Discord'},via:{ai:'SG',vpn:'LV',chat:'LV'},counts:{SG:3,LV:5,other:1},warnings:[],history:[],rows:[]};
+function row(host,group,ip,via,status='ok',reason=''){
+  report.rows.push({host,group,want:report.via[group],hits:ip?[{ip,via}]:[],status,reasons:reason?[reason]:[]});
+}
+row('chat.example','chat','192.0.2.8','SG','conflict','Общий IP с chatgpt.com и cdn.oaistatic.com');
+row('maps.cdn.example','ai','198.51.100.42','LV','conflict','Сеть 198.51.100.0/24 в списке «VPN»');
+row('mail.example','ai','203.0.113.19','other','error');
+row('chatgpt.com','ai','192.0.2.8','SG');
+row('api.openai.com','ai','192.0.2.11','SG');
+row('cdn.oaistatic.com','ai','192.0.2.8','SG');
+row('claude.ai','ai','192.0.2.17','SG');
+row('github.com','vpn','203.0.113.17','LV');
+row('telegram.org','vpn','203.0.113.15','LV');
+row('discord.com','chat','203.0.113.4','LV');
+row('gateway.discord.gg','chat','203.0.113.5','LV');
+row('discordapp.net','chat',null,null,'empty');
+report.cases={dns:{groups:['ai','chat'],hosts:['chatgpt.com','chat.example']},net:{groups:['ai','vpn'],hosts:['maps.cdn.example'],network:'198.51.100.0/24'}};
+report.priorities={};
+report.rows[0].cases=['dns'];
+report.rows[1].cases=['net'];
+report.history.push({at:report.at,counts:report.counts,warnings:['Общий IP с chatgpt.com']});
+window.requests=[];
+document.querySelector('ha-route-watch').hass={async callWS(msg){
+  requests.push(msg);
+  if(msg.action==='priority'){
+    if(msg.group)report.priorities[msg.case]=msg.group;else delete report.priorities[msg.case];
+  }
+  if(msg.action==='set') report.enabled=msg.enabled?[...new Set([...report.enabled,msg.group])]:report.enabled.filter(k=>k!==msg.group);
+  if(msg.action==='refresh') report.at=new Date().toISOString();
+  return structuredClone(report);
+}};
+</script></html>

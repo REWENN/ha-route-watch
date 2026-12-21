@@ -1,0 +1,19 @@
+{
+  "domain": "route_watch",
+  "name": "Route Watch",
+  "codeowners": ["@REWENN"],
+  "config_flow": true,
+  "dependencies": [
+    "frontend",
+    "panel_custom",
+    "websocket_api",
+    "persistent_notification",
+    "keenetic_router_pro"
+  ],
+  "documentation": "https://github.com/REWENN/ha-route-watch",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/REWENN/ha-route-watch/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "1.0.2"
+}
