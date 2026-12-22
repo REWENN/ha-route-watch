@@ -93,11 +93,21 @@ class Integration(unittest.IsolatedAsyncioTestCase):
 
     async def test_panel_and_frequency(self):
         self.assertTrue(self.rt.panel_custom.async_register_panel.call_args.kwargs["require_admin"])
-        self.assertEqual(self.rt.async_track_time_interval.call_args.args[2].total_seconds(),900)
+        self.assertEqual([c.args[2].total_seconds() for c in self.rt.async_track_time_interval.call_args_list],
+                         [10,900])
         self.assertFalse(self.runtime.enabled)
         sensor=self.sensor.RouteStatus(self.runtime,"id")
         self.assertNotIn("rows",sensor.extra_state_attributes)
         self.assertFalse(await component.async_setup_entry(self.h,self.entry))
+
+    async def test_admin_analytics(self):
+        self.connection.user.is_admin=False
+        await self.command(action="analytics")
+        self.connection.send_result.assert_not_called()
+        self.connection.user.is_admin=True
+        async with self.runtime.lock:
+            await self.command(action="analytics")
+        self.assertEqual(self.connection.send_result.call_args.args[1]["events"],[])
 
     async def test_scope_and_guards(self):
         self.connection.user.is_admin=False
@@ -150,3 +160,60 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.runtime.data["cases"]={}
         await choose("")
         self.assertFalse(self.runtime.choices)
+
+    async def test_split_inactive_known_pair_only(self):
+        self.runtime.refresh=AsyncMock()
+        key="dns|a|ai.example|v|video.example"
+        msg=dict(id=11,action="priority",case=key,group="__separate__")
+        await self.rt.control(self.h,self.connection,msg)
+        self.assertFalse(self.runtime.choices)
+        self.runtime.choices[key]="a"
+        await self.rt.control(self.h,self.connection,msg)
+        self.assertEqual(self.runtime.choices[key],"__separate__")
+        self.runtime.refresh.assert_awaited_once_with(manual=True)
+
+    async def test_selected_split_rechecks_on_repeat_only_with_explicit_flag(self):
+        key="dns|a|one.example|v|two.example"
+        self.runtime.choices[key]="__separate__"
+        self.runtime.refresh=AsyncMock()
+        await self.rt.control(self.h,self.connection,dict(id=2,action="priority",case=key,
+                              group="__separate__",apply_split=True))
+        self.runtime.refresh.assert_awaited_once_with(manual=True,split_key=key)
+
+    async def test_shared_client_for_reads_and_writes(self):
+        self.h.loop=asyncio.get_running_loop()
+        client=SimpleNamespace(_base="http://192.168.10.2:80",_sign_in_attempts=1,
+            _rci_get=AsyncMock(return_value={"ok":1}),_rci_post=AsyncMock(return_value=[{"ok":1}]))
+        self.h.data["keenetic_router_pro"]={"router-id":{"client":client}}
+        source=SimpleNamespace(entry_id="router-id",data=dict(host=self.data["host"],
+            port=80,ssl=False,use_challenge_auth=True))
+        for _ in range(2):
+            router=self.rt.probe.Router(self.h,source)
+            result=await asyncio.to_thread(router.read,"show/interface")
+            self.assertEqual(result,{"ok":1})
+            self.assertEqual(router.sign_ins,0)
+            with self.assertRaises(ValueError):
+                await asyncio.to_thread(router.read,"system/configuration")
+        await asyncio.to_thread(repair.post,router,{"test":{}})
+        client._rci_post.assert_awaited_once_with("",[{"test":{}}])
+        self.assertEqual(client._rci_get.await_count,2)
+        client._base="http://192.168.10.3:80"
+        with self.assertRaises(ValueError):
+            self.rt.probe.Router(self.h,source)
+        self.h.data["keenetic_router_pro"].clear()
+        with self.assertRaises(KeyError):
+            self.rt.probe.Router(self.h,source)
+
+    async def test_fast_skip_disabled_busy_and_backoff(self):
+        self.h.loop=asyncio.get_running_loop()
+        self.runtime.data.update(ready=True,counts={},warnings=[])
+        self.runtime.router=Mock(side_effect=RuntimeError("private"))
+        await self.runtime.tick()
+        self.runtime.enabled={"a"}
+        async with self.runtime.lock:
+            await self.runtime.tick()
+        self.runtime.router.assert_not_called()
+        await self.runtime.tick()
+        await self.runtime.tick()
+        self.runtime.router.assert_called_once()
+        self.assertEqual(self.runtime.data["watch"]["error"],"RuntimeError")

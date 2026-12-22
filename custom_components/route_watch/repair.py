@@ -24,7 +24,8 @@ def configure(folder, data):
     ai, discord, vpn = (data[k] for k in ("ai", "discord", "vpn"))
     CORE = {**{h: ai if via == "SG" else discord for h, via in probe.EXPECTED.items()},
             "www.youtube.com": vpn, "github.com": vpn, "telegram.org": vpn,
-            "www.instagram.com": vpn, "www.tiktok.com": vpn}
+            "www.instagram.com": vpn, "www.tiktok.com": vpn,
+            "youtubei.googleapis.com": vpn, "i.ytimg.com": vpn, "m.youtube.com": vpn}
     probe.ROUTER = data["host"]
     probe.TUNNELS = dict(data["tunnels"])
     probe.PC = data.get("pc")
@@ -128,7 +129,9 @@ def check_ip(router, sample, groups, active, ip, group_id, host):
         for g, net in policy["networks"]:
             if net not in entries(groups[g]):
                 raise Conflict("Изменилась ручная подсеть")
-    elif any(ip in ips and sample["owners"][h] != group_id for h, ips in sample["dns"].items()):
+    elif any(ip in ips and sample["owners"][h] != group_id and not (
+            policy.get("separate") and policy["hosts"].get(h) == owners.get(h)
+            and expected.get(h) == tag) for h, ips in sample["dns"].items()):
         raise Conflict("Общий IP у разных списков")
     for name, group in groups.items():
         if group.get("exclude"):
@@ -156,7 +159,7 @@ def check_ip(router, sample, groups, active, ip, group_id, host):
             for entry in group.get("entry", []):
                 if any(v["address"] == ip and v.get("ttl") != 0 for v in entry.get("ipv4", [])):
                     peer = entry.get("fqdn-ace", entry.get("fqdn","")).strip(".").lower()
-                    if winner and live["policy-name"] == "default" and policy["hosts"].get(peer) == name:
+                    if (winner or policy.get("separate")) and live["policy-name"] == "default" and policy["hosts"].get(peer) == name:
                         confirmed_peers.add(peer)
                         continue
                     if name == group_id and live["policy-name"] == "default":
@@ -179,8 +182,8 @@ def confirm(host, ip):
 
 
 def post(router, body):
-    response, raw = router._request("/rci/", [body])
-    if response.status != 200 or b'"error"' in raw or not json.loads(raw):
+    result = router.post([body])
+    if not result or '"error"' in json.dumps(result):
         raise RuntimeError("RCI write failed")
 
 
@@ -210,7 +213,7 @@ def rollback(router, owned, change):
     current = router.read("object-group/fqdn")[group]
     if current.get("description") != LABELS[group]:
         raise Conflict("Список изменён во время операции")
-    original = json.loads((BASE / "before-change.json").read_text())
+    original = json.loads((BASE / "before-change.json").read_text(encoding="utf-8"))
     if (ip in entries(original[group]) and owned.get(ip, {}).get("group") != group):
         raise Conflict("Адрес не принадлежит монитору")
     if entries(current) - {ip} != entries(original[group]) - {ip}:
@@ -270,33 +273,221 @@ def change_one(router, owned, group, ip, now, host=None, tag=None, sample=None):
         raise
 
 
+def _plain_member(groups, group, host):
+    obj = groups[group]
+    return (group in LABELS and obj.get("description") == LABELS[group] and not obj.get("exclude")
+            and host in domains(obj) and obj["include"].count({"address": host}) == 1)
+
+
+def _member_command(group, host, remove=False):
+    item = {"address": host}
+    if remove:
+        item["no"] = True
+    return {"object-group": {"fqdn": {group: {"include": [item]}}}}
+
+
+def restore_member(router, pending):
+    for attempt in range(3):
+        try:
+            return _restore_member(router, pending)
+        except Conflict:
+            raise
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(0.3)
+
+
+def _restore_member(router, pending):
+    """Repair only a missing original member, even after an interrupted refresh."""
+    group, host = pending["group"], pending["host"]
+    original = json.loads((BASE / "before-change.json").read_text(encoding="utf-8"))
+    if not _plain_member(original, group, host):
+        raise Conflict("Нет исходного домена в снимке")
+    current = router.read("object-group/fqdn")
+    if current.get(group, {}).get("description") != LABELS[group]:
+        raise Conflict("Изменилось имя списка при восстановлении")
+    if host not in entries(current[group]):
+        if entries(current[group]) != entries(original[group]) - {host}:
+            raise Conflict("Список изменён вручную. Проверьте запись " + host)
+        post(router, _member_command(group, host))
+        current = router.read("object-group/fqdn")
+    if not _plain_member(current, group, host):
+        raise Conflict("Не подтверждено восстановление " + host)
+    PENDING.unlink()
+    if set(original) != set(current) or any(
+            sorted(original[g].get("include", []), key=str) != sorted(current[g].get("include", []), key=str)
+            for g in original):
+        raise Conflict("Состав списков изменился во время обновления")
+
+
+def _expired_binding(router, group, host, ip):
+    for policy in router.read("show/object-group/fqdn")["policy"]:
+        if policy["policy-name"] != "default":
+            continue
+        for row in policy.get("group", []):
+            if row["group-name"] != group:
+                continue
+            for entry in row.get("entry", []):
+                if (entry.get("parent") or "").strip(".").lower() == host:
+                    return False
+            for entry in row.get("entry", []):
+                if entry.get("type") != "config" or entry.get("fqdn-ace") != host:
+                    continue
+                for addr in entry.get("ipv4", []):
+                    if addr["address"] == ip:
+                        ttl, age = addr.get("ttl"), addr.get("last-updated")
+                        return (type(ttl) is int and type(age) is int and ttl > 0
+                                and age > ttl + 60)
+    return False
+
+
+def _wait_detached(router, group, host):
+    """Wait for the running FQDN table to catch up with the config change."""
+    for delay in (0.7, 0.8, 1.0, 1.0):
+        time.sleep(delay)
+        policies = router.read("show/object-group/fqdn")["policy"]
+        if not any(entry.get("fqdn-ace", entry.get("fqdn", "")).strip(".").lower() == host
+                   for policy in policies if policy["policy-name"] == "default"
+                   for row in policy.get("group", []) if row["group-name"] == group
+                   for entry in row.get("entry", [])):
+            # Let the routing daemon finish removing the old IP set too.
+            time.sleep(1.0)
+            return True
+    return False
+
+
+def split_stale(router, sample, old, state, now, actions, warnings, enabled, owned, groups,
+                requested=None):
+    """Refresh at most one stale member of a fully reviewed DNS overlap."""
+    state["split_wait"] = {k: t for k, t in old.get("split_wait", {}).items() if t > now}
+    for ip, policy in sample.get("policies", {}).items():
+        if not policy.get("separate") or ip in owned or sample.get("dynamic", {}).get(ip):
+            continue
+        keys = policy["keys"]
+        if requested is not None and requested not in keys:
+            continue
+        hosts = policy["hosts"]
+        if not all(sample["dns"].get(h) for h in hosts):
+            continue
+        if not set(hosts.values()) <= enabled or not all(_plain_member(groups, g, h) for h, g in hosts.items()):
+            continue
+        current = [h for h in hosts if ip in sample["dns"][h]]
+        if not current or len({sample["expected"][h] for h in current}) != 1:
+            continue
+        target = current[0]
+        want = sample["expected"][target]
+        opposite = [h for h in hosts if sample["expected"][h] != want]
+        if not opposite or any(set(sample["dns"][a]) & set(sample["dns"][b])
+                               for a in hosts if sample["expected"][a] == want for b in opposite):
+            continue
+        stale = next((h for h in opposite if not requested or h in requested.split("|")[2::2]), None)
+        if stale is None or sample["routes"].get(ip) != sample["via"][hosts[stale]]:
+            continue
+        group = hosts[stale]
+        if any(stale in other["hosts"] and (not other["separate"] or
+               any(not sample["dns"].get(h) or (sample["expected"][h] != sample["expected"][stale]
+                   and set(sample["dns"][h]) & set(sample["dns"][stale])) for h in other["hosts"]))
+               for other in sample["policies"].values()):
+            continue
+        wait = max(old.get("manual_wait", {}).get(k, 0) for k in keys)
+        if requested and wait > now:
+            warnings.append("Повторное обновление отложено · осталось " +
+                            str(wait - now) + " с")
+            return False
+        if not requested and any(k in state["split_wait"] for k in keys):
+            continue
+        if not _expired_binding(router, group, stale, ip):
+            sample.setdefault("split_notes", {})[ip] = "Ожидается истечение TTL + 60 с или освобождение поддоменов · " + stale
+            continue
+        fresh = probe.lookups(list(hosts))
+        if any(not fresh[h] or set(fresh[h]) != set(sample["dns"][h]) for h in hosts):
+            continue
+        if probe.measure(router, [ip])[0].get(ip) != sample["via"][group]:
+            continue
+        latest, active = preflight(router, owned)
+        if latest != groups or active != sample["active"] or router.read("show/last-change")["fail-safe"]["unsaved"] is not False:
+            raise Conflict("Конфигурация изменилась. Обновление кэша отложено")
+        check_ip(router, sample, latest, active, ip, hosts[target], target)
+        if not _expired_binding(router, group, stale, ip):
+            continue
+        state["split_wait"].update(dict.fromkeys(keys, now + 300))
+        if requested:
+            state["manual_wait"] = {k: t for k, t in old.get("manual_wait", {}).items() if t > now}
+            state["manual_wait"].update(dict.fromkeys(keys, now + 60))
+        pending = {"mode": "refresh", "host": stale, "group": group}
+        save(BASE / "before-change.json", latest)
+        save(PENDING, pending)
+        try:
+            # Netcraze can coalesce a delete/add batch and retain the old cache.
+            # Use separate calls without saving the intermediate configuration.
+            post(router, _member_command(group, stale, True))
+            detached = _wait_detached(router, group, stale)
+        finally:
+            restore_member(router, pending)
+        time.sleep(2)
+        if ([r for r in router.read("dns-proxy/route") if not r.get("disable")] != active
+                or router.read("show/last-change")["fail-safe"]["unsaved"] is not False):
+            raise Conflict("Проверьте правила и несохранённые изменения роутера")
+        updated = probe.lookups(list(hosts))
+        ips = sorted({addr for values in updated.values() for addr in values})
+        routes, _ = probe.measure(router, ips)
+        sample["dns"].update(updated)
+        sample["routes"].update(routes)
+        current_ips = {addr for values in sample["dns"].values() for addr in values}
+        sample["routes"] = {i: route for i, route in sample["routes"].items() if i in current_ips}
+        sample["cache_refreshed"] = True
+        actions.append("Восстановлена запись " + stale)
+        if any(set(updated[h]) != set(fresh[h]) or
+               any(routes.get(i) != sample["expected"][h] for i in updated[h]) for h in hosts):
+            warnings.append("После обновления кэша не все маршруты подтверждены · " + ", ".join(hosts))
+            if not detached:
+                warnings.append("Роутер сохранил привязку во время удаления · " + stale)
+            elif _expired_binding(router, group, stale, ip):
+                warnings.append("Роутер вернул прежнюю привязку из кэша · " + stale)
+            state["split_wait"].update(dict.fromkeys(keys, now + 900))
+        else:
+            state["split_wait"].update(dict.fromkeys(keys, now + 60))
+            actions.append("Проверено · " + ", ".join(h + " → " + sample["expected"][h] for h in hosts))
+        return True
+    return False
+
+
 def maintain(router, sample, old, state, now, actions, warnings, enabled):
-    owned = json.loads(LEDGER.read_text()) if LEDGER.exists() else {}
+    owned = json.loads(LEDGER.read_text(encoding="utf-8")) if LEDGER.exists() else {}
     if PENDING.exists():
-        pending = json.loads(PENDING.read_text())
+        if sample.get("partial"):
+            return
+        pending = json.loads(PENDING.read_text(encoding="utf-8"))
         if pending["group"] not in enabled:
             raise Conflict("Незавершённая правка в отключённом списке")
+        if pending.get("mode") == "refresh":
+            restore_member(router, pending)
+            warnings.append("Восстановлена запись после обновления кэша")
+            return
         rollback(router, owned, pending)
         warnings.append("Незавершённое изменение снято")
         return
     if "error" in sample or sample["down"]:
         return
+    state["cooldown"] = {ip: t for ip, t in old.get("cooldown", {}).items() if t > now}
     groups, active = preflight(router, owned)
+    if sample.get("active", active) != active:
+        raise Conflict("Правила изменились во время замера")
+    if split_stale(router, sample, old, state, now, actions, warnings, enabled, owned, groups):
+        return
     bad = candidates(sample)
     evidence = {}
     for ip, hosts in bad.items():
         policy = sample.get("policies", {}).get(ip, {})
-        if policy and not policy["winner"]:
+        if policy and (not policy["winner"] or not set(policy["hosts"]) <= sample["dns"].keys()):
             continue
         for host in hosts:
             group = policy.get("winner") or sample["owners"][host]
             if group in enabled:
-                evidence.setdefault(ip, []).append([host, group, priority.signature(sample, ip)])
-    state["evidence"] = evidence
-    state["owners"] = sample["owners"]
-    state["via"] = sample["via"]
-    state["cooldown"] = {ip: t for ip, t in old.get("cooldown", {}).items() if t > now}
-    for ip, row in owned.items():
+                evidence.setdefault(ip, (host, group))
+    # A partial sample has no authority to retire or reassign any owned entry.
+    for ip, row in (() if sample.get("partial") else owned.items()):
         group = row["group"]
         if group not in enabled:
             continue
@@ -313,22 +504,14 @@ def maintain(router, sample, old, state, now, actions, warnings, enabled):
             return
         if seen:
             row["last"] = now
-    if owned:
+    if owned and not sample.get("partial"):
         save(LEDGER, owned)
-    if not 600 <= now - old.get("at", 0) <= 2700 or old.get("via") != sample["via"]:
-        return
-    previous = old.get("evidence", {})
-    prior = [item for values in previous.values() for item in values]
-    for ip in sorted(evidence, key=lambda x: x not in previous):
-        common = [item for item in evidence[ip] if item in prior]
-        if not common or ip in owned or ip in state["cooldown"]:
+    for ip, (host, group) in evidence.items():
+        if ip in owned or ip in state["cooldown"]:
             continue
         if len(owned) >= MAX_OWNED:
             raise Conflict("Лимит автоматических адресов")
-        host, group, scope = common[0]
         tag = sample["via"][group]
-        if group not in enabled or old.get("owners", {}).get(host) != sample["owners"][host]:
-            continue
         if sum(r["host"] == host for r in owned.values()) >= 4:
             if host not in state.setdefault("limited", []):
                 state["limited"].append(host)
@@ -345,7 +528,9 @@ def maintain(router, sample, old, state, now, actions, warnings, enabled):
             for peer in sample.get("policies", {}).get(ip, {}).get("hosts", {}):
                 if peer != host and ip in sample["dns"].get(peer, []) and ip not in probe.lookups([peer])[peer]:
                     raise Conflict("Изменились общие адреса DNS")
-            if probe.measure(router, [ip])[0].get(ip) not in ({"SG", "LV", "other"} - {tag}):
+            measured = probe.measure(router, [ip])[0].get(ip, "unknown")
+            if measured != sample["routes"][ip]:
+                sample["routes"][ip] = measured
                 continue
             change_one(router, owned, group, ip, now, host, tag, sample)
         except Conflict as exc:

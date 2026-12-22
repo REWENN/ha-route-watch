@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 .storage/
+analytics.db*
 *.log
 history.json
 owned.json

@@ -15,5 +15,5 @@
   "issue_tracker": "https://github.com/REWENN/ha-route-watch/issues",
   "requirements": [],
   "single_config_entry": true,
-  "version": "1.0.2"
+  "version": "1.1.0"
 }

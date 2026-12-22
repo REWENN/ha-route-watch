@@ -2,10 +2,14 @@
 from collections import defaultdict
 import ipaddress
 
+SEPARATE = "__separate__"
+
 
 def cached_peers(router, sample):
     """The router may retain a previous A record until its own TTL expires."""
     peers = defaultdict(set)
+    dynamic = sample["dynamic"] = {}
+    bindings = sample["bindings"] = {}
     for policy in router.read("show/object-group/fqdn").get("policy", []):
         if policy.get("policy-name") != "default":
             continue
@@ -14,11 +18,20 @@ def cached_peers(router, sample):
             for item in group.get("entry", []):
                 host = item.get("fqdn-ace", item.get("fqdn", "")).lower().strip(".")
                 if sample["owners"].get(host) != name:
+                    parent = (item.get("parent") or "").lower().strip(".")
+                    if parent and sample["owners"].get(parent) == name:
+                        for value in item.get("ipv4", []):
+                            ip = value["address"]
+                            if ip in sample["routes"] and value.get("ttl") != 0:
+                                dynamic.setdefault(ip, set()).add((name, parent))
                     continue
                 for value in item.get("ipv4", []):
                     ip = value["address"]
                     if ip in sample["routes"] and value.get("ttl") != 0:
                         peers[ip].add(host)
+                        bindings.setdefault(ip, {})[host] = {
+                            "type": item.get("type"), "ttl": value.get("ttl"),
+                            "age": value.get("last-updated")}
     return peers
 
 
@@ -66,8 +79,10 @@ def resolve(sample, groups, labels, choices, owned, cached=None):
         if not links:
             continue
         votes = {choices.get(k) if choices.get(k) in cases[k]["groups"] else None for k in links}
+        # Every cross-exit edge on this IP must have explicit consent.
+        separate = all(k.startswith("dns|") and choices.get(k) == SEPARATE for k in links)
         winner = next(iter(votes)) if len(votes) == 1 else None
-        policies[ip] = dict(keys=sorted(links), winner=winner, networks=allowed_nets,
+        policies[ip] = dict(keys=sorted(links), winner=winner, separate=separate, networks=allowed_nets,
                             hosts=participants, want=sample["via"].get(winner))
     sample["policies"] = policies
     sample["cases"] = cases

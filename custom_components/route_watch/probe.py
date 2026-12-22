@@ -1,8 +1,6 @@
 """Network probe. All blocking calls run in the HA executor."""
 import asyncio
-import http.client
 import ipaddress
-import json
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -28,63 +26,44 @@ DOMAINS = {
 EXPECTED = {name: route for route, names in DOMAINS.items() for name in names}
 
 class Router:
-    def __init__(self, data):
-        self.data = data
+    """Executor adapter for the already configured, HA-owned Keenetic client."""
+
+    def __init__(self, hass, source):
+        data = source.data
         self.host = str(ipaddress.IPv4Address(data["host"]))
         if data["port"] != 80 or data["ssl"] or not data.get("use_challenge_auth"):
             raise ValueError("NDW4 over local HTTP required")
         if not any(ipaddress.ip_address(self.host) in ipaddress.ip_network(n)
                    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
             raise ValueError("Local IPv4 required")
-        self.cookie = ""
+        self.loop = hass.loop
+        self.client = hass.data["keenetic_router_pro"][source.entry_id]["client"]
+        if self.client._base != f"http://{self.host}:80":
+            raise ValueError("Unexpected router endpoint")
+        self.attempts = self.client._sign_in_attempts
 
-    def _request(self, path, obj=None):
-        conn = http.client.HTTPConnection(self.host, timeout=8)
+    @property
+    def sign_ins(self):
+        return self.client._sign_in_attempts - self.attempts
+
+    def _wait(self, coro):
+        # RCI belongs to HA's event loop. The caller always runs in an executor.
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         try:
-            conn.request("GET" if obj is None else "POST", path,
-                         None if obj is None else json.dumps(obj).encode(),
-                         {"Cookie": self.cookie, "Content-Type": "application/json"})
-            response = conn.getresponse()
-            if response.getheader("Set-Cookie"):
-                self.cookie = response.getheader("Set-Cookie").split(";")[0]
-            response.headers.getall = response.headers.get_all
-            return response, response.read()
-        finally:
-            conn.close()
+            return future.result(timeout=45)
+        except TimeoutError:
+            future.cancel()
+            raise
 
-    def login(self):
-        # A private module instance keeps the adapter isolated from the running integration.
-        import importlib.util
-        from custom_components.keenetic_router_pro import ndw4
-        spec = importlib.util.spec_from_file_location("ndw4", ndw4.__file__)
-        nd = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(nd)
-        data = self.data
-        base = "http://" + self.host
-        response, _ = self._request("/auth")
-        _, endpoint = nd.parse_offer(response.headers)
-        if not endpoint:
-            raise RuntimeError("NDW4 unavailable")
-
-        async def transport(session, method, url, payload, cookie, timeout):
-            if (method, url) not in (("POST", base + endpoint), ("GET", base + "/auth")):
-                raise RuntimeError("Unexpected auth request")
-            r, _ = self._request(url[len(base):], payload)
-            return r.status, r.headers, self.cookie
-
-        nd._request = transport
-        self.cookie = asyncio.run(nd.async_login(None, base, endpoint, data["username"],
-                                                data["password"], self.cookie, 8))
+    def post(self, batch):
+        return self._wait(self.client._rci_post("", batch))
 
     def read(self, path):
         if path not in ("show/ip/nat", "show/interface", "show/last-change",
                         "dns-proxy/route", "object-group/fqdn", "show/object-group/fqdn",
                         "ip/route"):
             raise ValueError("Unsupported request")
-        r, body = self._request("/rci/" + path)
-        if r.status != 200:
-            raise RuntimeError("RCI read failed")
-        return json.loads(body)
+        return self._wait(self.client._rci_get(path))
 
 
 def connect(addr):
@@ -131,7 +110,16 @@ async def resolve_core(names):
     import aiodns
     names = list(names)
     resolver = aiodns.DNSResolver(nameservers=[ROUTER], timeout=2, tries=2)
-    slots = asyncio.Semaphore(4)
+    # Limiting concurrency alone still floods a caching LAN resolver. Space
+    # small batches so a burst does not send filtered domains to fallback DNS.
+    async def batches(items):
+        answers = {}
+        for offset in range(0, len(items), 4):
+            if offset:
+                await asyncio.sleep(0.5)
+            batch = items[offset:offset+4]
+            answers.update(zip(batch, await asyncio.gather(*(lookup(n) for n in batch))))
+        return answers
 
     async def lookup(name):
         try:
@@ -145,17 +133,13 @@ async def resolve_core(names):
         except (aiodns.error.DNSError, OSError, ValueError):
             return []
 
-    async def bounded(name):
-        async with slots:
-            return await lookup(name)
-
-    answers = dict(zip(names, await asyncio.gather(*(bounded(n) for n in names))))
+    answers = await batches(names)
     missing = [name for name in names if not answers[name]]
     if missing:
         await asyncio.sleep(0.5)
         # A second pass through a fresh resolver avoids reusing a cached negative reply.
         resolver = aiodns.DNSResolver(nameservers=[ROUTER], timeout=3, tries=2)
-        answers.update(zip(missing, await asyncio.gather(*(bounded(n) for n in missing))))
+        answers.update(await batches(missing))
     return answers
 
 

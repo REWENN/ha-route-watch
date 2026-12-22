@@ -22,14 +22,22 @@ row('telegram.org','vpn','203.0.113.15','LV');
 row('discord.com','chat','203.0.113.4','LV');
 row('gateway.discord.gg','chat','203.0.113.5','LV');
 row('discordapp.net','chat',null,null,'empty');
-report.cases={dns:{groups:['ai','chat'],hosts:['chatgpt.com','chat.example']},net:{groups:['ai','vpn'],hosts:['maps.cdn.example'],network:'198.51.100.0/24'}};
+const pair='dns|ai|chatgpt.com|chat|chat.example';
+report.cases={[pair]:{groups:['ai','chat'],hosts:['chatgpt.com','chat.example']},net:{groups:['ai','vpn'],hosts:['maps.cdn.example'],network:'198.51.100.0/24'}};
 report.priorities={};
-report.rows[0].cases=['dns'];
+report.rows[0].cases=[pair];
 report.rows[1].cases=['net'];
 report.history.push({at:report.at,counts:report.counts,warnings:['Общий IP с chatgpt.com']});
 window.requests=[];
 document.querySelector('ha-route-watch').hass={async callWS(msg){
   requests.push(msg);
+  if(msg.action==='analytics'){
+    const event={at:report.at,counts:report.counts,kind:'full',before:{},problems:{'route/chat.example':['192.0.2.8 SG (expected LV)']},
+      actions:[],warnings:[],changes:{'chat.example':{added:['192.0.2.8'],removed:['192.0.2.9']}},routes:{'chat.example':[['192.0.2.8','LV','SG']]}};
+    const n=Number(msg.category!=='actions'&&JSON.stringify(event).includes(msg.search));
+    return {events:n?[event]:[],total:n,issues:n,actions:0,changes:n,top:n?[['chat.example',1]]:[],size:15,
+      services:n?{'chat.example':{issues:1,changes:1,seconds:0,fixed:0}}:{}};
+  }
   if(msg.action==='priority'){
     if(msg.group)report.priorities[msg.case]=msg.group;else delete report.priorities[msg.case];
   }

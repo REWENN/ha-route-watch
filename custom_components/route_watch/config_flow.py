@@ -8,9 +8,7 @@ from homeassistant import config_entries
 from . import DOMAIN, probe, monitor
 
 
-def discover(entry):
-    router = probe.Router(entry.data)
-    router.login()
+def discover(router):
     return (router.read("object-group/fqdn"), router.read("show/interface"),
             router.read("dns-proxy/route"), router.host)
 
@@ -29,7 +27,7 @@ class Flow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input:
             self.router_id = user_input["router"]
             try:
-                self.snapshot = await self.hass.async_add_executor_job(discover, routers[self.router_id])
+                self.snapshot = await self.hass.async_add_executor_job(discover, probe.Router(self.hass, routers[self.router_id]))
             except Exception:
                 errors["base"] = "cannot_connect"
             else:
